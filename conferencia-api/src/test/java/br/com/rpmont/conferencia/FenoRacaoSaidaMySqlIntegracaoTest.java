@@ -7,6 +7,9 @@ import br.com.rpmont.conferencia.enums.SituacaoProdutoFenoRacao;
 import br.com.rpmont.conferencia.enums.TipoMovimentacaoFenoRacao;
 import br.com.rpmont.conferencia.enums.TipoProdutoFenoRacao;
 import br.com.rpmont.conferencia.enums.UnidadeControleFenoRacao;
+import br.com.rpmont.conferencia.exception.ConflictException;
+import br.com.rpmont.conferencia.exception.ForbiddenException;
+import br.com.rpmont.conferencia.exception.ResourceNotFoundException;
 import br.com.rpmont.conferencia.model.LoteFenoRacao;
 import br.com.rpmont.conferencia.model.MovimentacaoFenoRacao;
 import br.com.rpmont.conferencia.model.ProdutoFenoRacao;
@@ -105,23 +108,50 @@ class FenoRacaoSaidaMySqlIntegracaoTest {
             "springjpagenerateddl", "false",
             "springsqlinitmode", "never"
     );
-    private final String marca = UUID.randomUUID().toString().replace("-", "");
-    private final String matricula = "SAIDA-IT-" + marca;
-    private final String email = "t" + marca + "@example.invalid";
-    private final String nomeProduto = "Feno de teste " + marca;
-    private final String documento = "DOC-" + marca;
-    // DECIMAL(10,2), longe dos pesos operacionais usuais; nao garante ausencia
-    // de colisao. A UNIQUE fisica e obrigatoria e uma colisao causa rollback.
-    private final BigDecimal pesoUnidade = new BigDecimal(
-            new BigInteger(marca, 16).mod(BigInteger.valueOf(900_000_000L))
-                    .add(BigInteger.valueOf(100_000_000L)), 2);
+    private final List<Cenario> cenarios = new ArrayList<>();
     private boolean preparacaoIniciada;
     private boolean limpezaEmAndamento;
-    private Long usuarioId;
-    private Integer produtoId;
-    private Integer loteId;
-    private Long movimentacaoId;
     private List<String> registrosLocalizados = List.of();
+
+    private static final class Cenario {
+        private final String marca;
+        private final String matricula;
+        private final String email;
+        private final String nomeProduto;
+        private final String codigoLote;
+        private final String documento;
+        private final BigDecimal pesoUnidade;
+        private final String unidade;
+        private final int nivel;
+        private final String setor;
+        private final int quantidadeInicial;
+        private Long usuarioId;
+        private Integer produtoId;
+        private Integer loteId;
+
+        private Cenario(String unidade, int nivel, String setor, int quantidadeInicial) {
+            this.marca = UUID.randomUUID().toString().replace("-", "");
+            this.matricula = "SAIDA-IT-" + marca;
+            this.email = "t" + marca + "@example.invalid";
+            this.nomeProduto = "Feno de teste " + marca;
+            this.codigoLote = "LOTE-" + marca;
+            this.documento = "DOC-" + marca;
+            this.pesoUnidade = new BigDecimal(
+                    new BigInteger(marca, 16).mod(BigInteger.valueOf(900_000_000L))
+                            .add(BigInteger.valueOf(100_000_000L)), 2);
+            this.unidade = unidade;
+            this.nivel = nivel;
+            this.setor = setor;
+            this.quantidadeInicial = quantidadeInicial;
+        }
+    }
+
+    private record EstadoLote(Integer quantidadeAtual, BigDecimal pesoAtual,
+                              SituacaoLoteFenoRacao situacao, long movimentos) {
+    }
+
+    private static final class FalhaControladaRollback extends RuntimeException {
+    }
 
     private static void exigirHabilitacao() {
         if (!"true".equals(System.getProperty(HABILITACAO))) {
@@ -368,103 +398,297 @@ class FenoRacaoSaidaMySqlIntegracaoTest {
     void registrarSaidaAutorizadaPersisteSaldoEMovimentacao() throws Exception {
         verificarProxyTransacional();
         verificarDestinoEUnicidade();
-        final LocalDate hoje = LocalDate.now();
-        preparacaoIniciada = true;
-        // Qualquer colisao/assertiva/falha de flush desfaz toda a preparacao.
-        transacao().executeWithoutResult(status -> {
-            assertTrue(usuariosDaExecucao().isEmpty() && produtosDaExecucao().isEmpty()
-                            && lotesDaExecucao().isEmpty(),
-                    "Identificador sintetico ja ocupado; preparacao impedida");
-            Long existentes = em.createQuery(
-                    "select count(p) from ProdutoFenoRacao p where p.tipoProduto = :tipo and p.pesoUnidadeKg = :peso",
-                    Long.class).setParameter("tipo", TipoProdutoFenoRacao.FENO)
-                    .setParameter("peso", pesoUnidade).getSingleResult();
-            assertEquals(0L, existentes,
-                    "Peso sintetico ocupado: execucao impedida, sem reutilizar produto preexistente");
-
-            Usuario usuario = new Usuario();
-            usuario.setMatricula(matricula);
-            usuario.setNome("Teste Sintetico");
-            usuario.setSenha("hash-ficticio-sem-login");
-            usuario.setEmail(email);
-            usuario.setNivel(3);
-            usuario.setSetor("Baia");
-            usuario.setNomeCompleto("Usuario de teste de homologacao");
-            usuario.setUnidade("RPMont");
-            usuario.setStatusAcesso("LIBERADO");
-            usuario.setAtivo(true);
-            usuario.setDataCadastro(hoje);
-            usuario.setDataModificacao(LocalDateTime.now());
-            em.persist(usuario);
-            usuarioId = usuario.getId();
-            em.flush();
-
-            ProdutoFenoRacao produto = new ProdutoFenoRacao();
-            produto.setTipoProduto(TipoProdutoFenoRacao.FENO);
-            produto.setNomeProduto(nomeProduto);
-            produto.setUnidadeControle(UnidadeControleFenoRacao.FARDO);
-            produto.setPesoUnidadeKg(pesoUnidade);
-            produto.setSituacao(SituacaoProdutoFenoRacao.ATIVO);
-            produto.setUsuarioCadastroId(usuarioId);
-            produto.setDataCadastro(LocalDateTime.now());
-            em.persist(produto);
-            produtoId = produto.getId();
-            em.flush();
-
-            LoteFenoRacao lote = new LoteFenoRacao();
-            lote.setProduto(produto);
-            lote.setCodigoLote(matricula);
-            lote.setQuantidadeInicial(10);
-            lote.setQuantidadeAtual(10);
-            lote.setPesoTotalInicialKg(pesoUnidade.multiply(BigDecimal.TEN));
-            lote.setPesoTotalAtualKg(pesoUnidade.multiply(BigDecimal.TEN));
-            lote.setDataEntrada(hoje);
-            lote.setResponsavelRecebimento("Recebimento sintetico");
-            lote.setUnidade("RPMont");
-            lote.setSituacao(SituacaoLoteFenoRacao.ATIVO);
-            lote.setUsuarioCadastroId(usuarioId);
-            lote.setDataCadastro(LocalDateTime.now());
-            em.persist(lote);
-            loteId = lote.getId();
-            em.flush();
-        });
-
-        verificarProxyTransacional();
-        BigDecimal solicitada = pesoUnidade.add(BigDecimal.ONE);
-        var resposta = service.registrarSaida(new RegistrarSaidaFenoRacaoRequestDTO(
-                loteId, solicitada, hoje, "Servico sintetico", "Responsavel sintetico",
-                documento, "Teste de homologacao"), matricula);
+        Cenario cenario = criarCenario("RPMont", 3, "Baia", 10);
+        BigDecimal solicitada = cenario.pesoUnidade.add(BigDecimal.ONE);
+        var resposta = service.registrarSaida(requisicao(cenario, solicitada), cenario.matricula);
         assertNotNull(resposta);
-        movimentacaoId = resposta.id();
-        assertNotNull(movimentacaoId);
         assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Servico nao encerrou a transacao");
 
         // Outra transacao, sem caches de segundo nivel e sem entidades da preparacao.
         transacao().executeWithoutResult(status -> {
             em.clear();
-            LoteFenoRacao lote = em.find(LoteFenoRacao.class, loteId);
+            LoteFenoRacao lote = em.find(LoteFenoRacao.class, cenario.loteId);
             assertNotNull(lote);
             assertEquals(8, lote.getQuantidadeAtual());
-            assertDecimal(pesoUnidade.multiply(BigDecimal.valueOf(8)), lote.getPesoTotalAtualKg());
+            assertDecimal(cenario.pesoUnidade.multiply(BigDecimal.valueOf(8)), lote.getPesoTotalAtualKg());
             assertEquals(SituacaoLoteFenoRacao.ATIVO, lote.getSituacao());
-            List<MovimentacaoFenoRacao> movimentos = movimentosDoLote(loteId);
+            List<MovimentacaoFenoRacao> movimentos = movimentosDoLote(cenario.loteId);
             assertEquals(1, movimentos.size(), "Deve existir exatamente uma movimentacao do lote sintetico");
             MovimentacaoFenoRacao movimento = movimentos.getFirst();
-            assertEquals(movimentacaoId, movimento.getId());
+            assertEquals(resposta.id(), movimento.getId());
             assertEquals(TipoMovimentacaoFenoRacao.SAIDA, movimento.getTipoMovimentacao());
             assertEquals(SituacaoMovimentacaoFenoRacao.ATIVA, movimento.getSituacao());
-            assertEquals(produtoId, movimento.getProduto().getId());
-            assertEquals(usuarioId, movimento.getUsuarioId());
-            assertEquals(loteId, movimento.getLote().getId());
+            assertEquals(cenario.produtoId, movimento.getProduto().getId());
+            assertEquals(cenario.usuarioId, movimento.getUsuarioId());
+            assertEquals(cenario.loteId, movimento.getLote().getId());
             assertEquals(10, movimento.getSaldoAnterior());
             assertEquals(8, movimento.getSaldoPosterior());
             assertEquals(2, movimento.getQuantidadeUnidades());
-            assertDecimal(pesoUnidade, movimento.getPesoUnidadeKg());
+            assertDecimal(cenario.pesoUnidade, movimento.getPesoUnidadeKg());
             assertDecimal(solicitada, movimento.getQuantidadeSolicitadaKg());
-            assertDecimal(pesoUnidade.multiply(BigDecimal.valueOf(2)), movimento.getPesoMovimentadoKg());
-            assertDecimal(pesoUnidade.subtract(BigDecimal.ONE), movimento.getSobraCalculadaKg());
-            assertEquals(documento, movimento.getNumeroDocumento());
+            assertDecimal(cenario.pesoUnidade.multiply(BigDecimal.valueOf(2)), movimento.getPesoMovimentadoKg());
+            assertDecimal(cenario.pesoUnidade.subtract(BigDecimal.ONE), movimento.getSobraCalculadaKg());
+            assertEquals(cenario.documento, movimento.getNumeroDocumento());
         });
+    }
+
+    @Test
+    void usuarioComumDeSetorNaoAutorizadoNaoAlteraLote() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("RPMont", 3, "ALMOXARIFADO", 10);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ForbiddenException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void adminNaoPodeRegistrarSaidaComUnidadeInvalida() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("UNIDADE INVALIDA", 2, "BAIA", 10);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ForbiddenException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void adminMasterNaoPodeRegistrarSaidaComUnidadeInvalida() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("UNIDADE INVALIDA", 1, "BAIA", 10);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ForbiddenException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void usuarioNaoConsegueRetirarDeOutraUnidade() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("3º EPMONT", 3, "BAIA", 10);
+        Cenario usuarioDeOutraUnidade = criarCenario("RPMont", 3, "BAIA", 10);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ResourceNotFoundException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade),
+                        usuarioDeOutraUnidade.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void adminMasterTambemFicaRestritoAUnidadeDoLote() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("3º EPMONT", 3, "BAIA", 10);
+        Cenario adminMasterDeOutraUnidade = criarCenario("RPMont", 1, "BAIA", 10);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ResourceNotFoundException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade),
+                        adminMasterDeOutraUnidade.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void usuarioBloqueadoNaoAlteraLote() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("RPMont", 3, "BAIA", 10);
+        alterarEstadoUsuario(cenario, "BLOQUEADO", true);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ForbiddenException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void usuarioInativoNaoAlteraLote() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("RPMont", 3, "BAIA", 10);
+        alterarEstadoUsuario(cenario, "LIBERADO", false);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ForbiddenException.class,
+                () -> service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void saldoInsuficienteNaoAlteraLote() {
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("RPMont", 3, "BAIA", 2);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(ConflictException.class,
+                () -> service.registrarSaida(requisicao(cenario,
+                        cenario.pesoUnidade.multiply(BigDecimal.valueOf(3))), cenario.matricula));
+
+        assertEstado(cenario, antes);
+    }
+
+    @Test
+    void perfisEUnidadesLegitimosConseguemRegistrarSaida() {
+        verificarDestinoEUnicidadeSilenciosa();
+        List<Cenario> autorizados = List.of(
+                criarCenario("RPMont", 1, "SETOR SEM RELEVANCIA", 10),
+                criarCenario("3º EPMONT", 2, "SETOR SEM RELEVANCIA", 10),
+                criarCenario("RPMont", 3, "BAIA", 10),
+                criarCenario("3EPMONT", 3, "BAIAS", 10),
+                criarCenario("RPMont", 3, "FISCAL DE DIA", 10),
+                criarCenario("3º EPMONT", 3, "FISCAL_DE_DIA", 10));
+
+        for (Cenario cenario : autorizados) {
+            var resposta = service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula);
+            assertNotNull(resposta);
+            assertEquals(1, estado(cenario).movimentos());
+        }
+    }
+
+    @Test
+    void falhaControladaReverteEscritaRealDoServico() throws NoSuchMethodException {
+        verificarProxyTransacional();
+        verificarDestinoEUnicidadeSilenciosa();
+        Cenario cenario = criarCenario("RPMont", 3, "BAIA", 10);
+        EstadoLote antes = estado(cenario);
+
+        assertThrows(FalhaControladaRollback.class, () -> transacao().executeWithoutResult(status -> {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
+            var resposta = service.registrarSaida(requisicao(cenario, cenario.pesoUnidade), cenario.matricula);
+            assertNotNull(resposta);
+            em.flush();
+            EstadoLote durante = estadoNaTransacao(cenario);
+            assertEquals(9, durante.quantidadeAtual());
+            assertDecimal(cenario.pesoUnidade.multiply(BigDecimal.valueOf(9)), durante.pesoAtual());
+            assertEquals(1, durante.movimentos(), "A escrita deve existir antes da falha controlada");
+            throw new FalhaControladaRollback();
+        }));
+
+        assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+        EstadoLote depois = estado(cenario);
+        assertEquals(antes.quantidadeAtual(), depois.quantidadeAtual());
+        assertDecimal(antes.pesoAtual(), depois.pesoAtual());
+        assertEquals(antes.situacao(), depois.situacao());
+        assertEquals(0, depois.movimentos(), "Nenhuma movimentacao pode sobreviver ao rollback");
+    }
+
+    private Cenario criarCenario(String unidade, int nivel, String setor, int quantidadeInicial) {
+        Cenario cenario = new Cenario(unidade, nivel, setor, quantidadeInicial);
+        cenarios.add(cenario);
+        preparacaoIniciada = true;
+        transacao().executeWithoutResult(status -> {
+            assertTrue(usuariosDoCenario(cenario).isEmpty()
+                            && produtosDoCenario(cenario).isEmpty()
+                            && lotesDoCenario(cenario).isEmpty(),
+                    "Identificador sintetico ja ocupado; preparacao impedida");
+            Long existentes = em.createQuery(
+                    "select count(p) from ProdutoFenoRacao p where p.tipoProduto = :tipo and p.pesoUnidadeKg = :peso",
+                    Long.class).setParameter("tipo", TipoProdutoFenoRacao.FENO)
+                    .setParameter("peso", cenario.pesoUnidade).getSingleResult();
+            assertEquals(0L, existentes,
+                    "Peso sintetico ocupado: execucao impedida, sem reutilizar produto preexistente");
+
+            Usuario usuario = new Usuario();
+            usuario.setMatricula(cenario.matricula);
+            usuario.setNome("Teste Sintetico");
+            usuario.setSenha("hash-ficticio-sem-login");
+            usuario.setEmail(cenario.email);
+            usuario.setNivel(cenario.nivel);
+            usuario.setSetor(cenario.setor);
+            usuario.setNomeCompleto("Usuario de teste de homologacao");
+            usuario.setUnidade(cenario.unidade);
+            usuario.setStatusAcesso("LIBERADO");
+            usuario.setAtivo(true);
+            usuario.setDataCadastro(LocalDate.now());
+            usuario.setDataModificacao(LocalDateTime.now());
+            em.persist(usuario);
+            em.flush();
+            cenario.usuarioId = usuario.getId();
+
+            ProdutoFenoRacao produto = new ProdutoFenoRacao();
+            produto.setTipoProduto(TipoProdutoFenoRacao.FENO);
+            produto.setNomeProduto(cenario.nomeProduto);
+            produto.setUnidadeControle(UnidadeControleFenoRacao.FARDO);
+            produto.setPesoUnidadeKg(cenario.pesoUnidade);
+            produto.setSituacao(SituacaoProdutoFenoRacao.ATIVO);
+            produto.setUsuarioCadastroId(cenario.usuarioId);
+            produto.setDataCadastro(LocalDateTime.now());
+            em.persist(produto);
+            em.flush();
+            cenario.produtoId = produto.getId();
+
+            LoteFenoRacao lote = new LoteFenoRacao();
+            lote.setProduto(produto);
+            lote.setCodigoLote(cenario.codigoLote);
+            lote.setQuantidadeInicial(cenario.quantidadeInicial);
+            lote.setQuantidadeAtual(cenario.quantidadeInicial);
+            lote.setPesoTotalInicialKg(cenario.pesoUnidade.multiply(BigDecimal.valueOf(cenario.quantidadeInicial)));
+            lote.setPesoTotalAtualKg(cenario.pesoUnidade.multiply(BigDecimal.valueOf(cenario.quantidadeInicial)));
+            lote.setDataEntrada(LocalDate.now());
+            lote.setResponsavelRecebimento("Recebimento sintetico");
+            lote.setUnidade(cenario.unidade);
+            lote.setSituacao(SituacaoLoteFenoRacao.ATIVO);
+            lote.setUsuarioCadastroId(cenario.usuarioId);
+            lote.setDataCadastro(LocalDateTime.now());
+            em.persist(lote);
+            em.flush();
+            cenario.loteId = lote.getId();
+        });
+        return cenario;
+    }
+
+    private RegistrarSaidaFenoRacaoRequestDTO requisicao(Cenario cenario, BigDecimal quantidade) {
+        return new RegistrarSaidaFenoRacaoRequestDTO(
+                cenario.loteId, quantidade, LocalDate.now(), "Servico sintetico",
+                "Responsavel sintetico", cenario.documento, "Teste de homologacao");
+    }
+
+    private void alterarEstadoUsuario(Cenario cenario, String status, boolean ativo) {
+        transacao().executeWithoutResult(statusTransacao -> {
+            Usuario usuario = em.find(Usuario.class, cenario.usuarioId);
+            assertNotNull(usuario);
+            usuario.setStatusAcesso(status);
+            usuario.setAtivo(ativo);
+            em.flush();
+        });
+    }
+
+    private EstadoLote estado(Cenario cenario) {
+        return transacao().execute(status -> estadoNaTransacao(cenario));
+    }
+
+    private EstadoLote estadoNaTransacao(Cenario cenario) {
+        em.clear();
+        LoteFenoRacao lote = em.find(LoteFenoRacao.class, cenario.loteId);
+        assertNotNull(lote);
+        Long movimentos = em.createQuery(
+                        "select count(m) from MovimentacaoFenoRacao m where m.lote.id = :loteId", Long.class)
+                .setParameter("loteId", cenario.loteId).getSingleResult();
+        return new EstadoLote(lote.getQuantidadeAtual(), lote.getPesoTotalAtualKg(), lote.getSituacao(), movimentos);
+    }
+
+    private void assertEstado(Cenario cenario, EstadoLote esperado) {
+        EstadoLote atual = estado(cenario);
+        assertEquals(esperado.quantidadeAtual(), atual.quantidadeAtual());
+        assertDecimal(esperado.pesoAtual(), atual.pesoAtual());
+        assertEquals(esperado.situacao(), atual.situacao());
+        assertEquals(esperado.movimentos(), atual.movimentos());
+    }
+
+    private void verificarDestinoEUnicidadeSilenciosa() {
+        try {
+            verificarDestinoEUnicidade();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Falha na verificacao do destino MySQL", e);
+        }
     }
 
     private static void assertDecimal(BigDecimal esperado, BigDecimal atual) {
@@ -479,23 +703,23 @@ class FenoRacaoSaidaMySqlIntegracaoTest {
                 .getResultList();
     }
 
-    private List<Usuario> usuariosDaExecucao() {
+    private List<Usuario> usuariosDoCenario(Cenario cenario) {
         return em.createQuery("select u from Usuario u where u.matricula = :matricula or u.email = :email",
-                Usuario.class).setParameter("matricula", matricula).setParameter("email", email)
+                Usuario.class).setParameter("matricula", cenario.matricula).setParameter("email", cenario.email)
                 .setLockMode(limpezaEmAndamento ? LockModeType.PESSIMISTIC_WRITE : LockModeType.NONE)
                 .getResultList();
     }
 
-    private List<ProdutoFenoRacao> produtosDaExecucao() {
+    private List<ProdutoFenoRacao> produtosDoCenario(Cenario cenario) {
         return em.createQuery("select p from ProdutoFenoRacao p where p.nomeProduto = :nome",
-                ProdutoFenoRacao.class).setParameter("nome", nomeProduto)
+                ProdutoFenoRacao.class).setParameter("nome", cenario.nomeProduto)
                 .setLockMode(limpezaEmAndamento ? LockModeType.PESSIMISTIC_WRITE : LockModeType.NONE)
                 .getResultList();
     }
 
-    private List<LoteFenoRacao> lotesDaExecucao() {
+    private List<LoteFenoRacao> lotesDoCenario(Cenario cenario) {
         return em.createQuery("select l from LoteFenoRacao l where l.codigoLote = :codigo",
-                LoteFenoRacao.class).setParameter("codigo", matricula)
+                LoteFenoRacao.class).setParameter("codigo", cenario.codigoLote)
                 .setLockMode(limpezaEmAndamento ? LockModeType.PESSIMISTIC_WRITE : LockModeType.NONE)
                 .getResultList();
     }
@@ -508,22 +732,27 @@ class FenoRacaoSaidaMySqlIntegracaoTest {
 
     private List<String> identificarRegistros() {
         List<String> encontrados = new ArrayList<>();
-        for (var u : usuariosDaExecucao()) encontrados.add("usuario=" + u.getId());
-        for (var p : produtosDaExecucao()) encontrados.add("produto=" + p.getId());
-        for (var l : lotesDaExecucao()) {
-            encontrados.add("lote=" + l.getId());
-            for (var m : movimentosDoLote(l.getId())) encontrados.add("movimentacao=" + m.getId());
-        }
-        // Inclui dependentes mesmo se o lote tiver desaparecido ou perdido a marca.
-        if (loteId != null) {
-            for (var m : movimentosDoLote(loteId)) encontrados.add("movimentacaoDoLoteConhecido=" + m.getId());
-        }
-        if (usuarioId != null && em.find(Usuario.class, usuarioId) != null) encontrados.add("usuarioConhecido=" + usuarioId);
-        if (produtoId != null && em.find(ProdutoFenoRacao.class, produtoId) != null) encontrados.add("produtoConhecido=" + produtoId);
-        if (loteId != null && em.find(LoteFenoRacao.class, loteId) != null) encontrados.add("loteConhecido=" + loteId);
-        // O ID da resposta e somente diagnostico; nunca autoriza remocao.
-        if (movimentacaoId != null && em.find(MovimentacaoFenoRacao.class, movimentacaoId) != null) {
-            encontrados.add("movimentacaoDaResposta=" + movimentacaoId);
+        for (Cenario cenario : cenarios) {
+            for (var u : usuariosDoCenario(cenario)) encontrados.add("usuario=" + u.getId());
+            for (var p : produtosDoCenario(cenario)) encontrados.add("produto=" + p.getId());
+            for (var l : lotesDoCenario(cenario)) {
+                encontrados.add("lote=" + l.getId());
+                for (var m : movimentosDoLote(l.getId())) encontrados.add("movimentacao=" + m.getId());
+            }
+            if (cenario.loteId != null) {
+                for (var m : movimentosDoLote(cenario.loteId)) {
+                    encontrados.add("movimentacaoDoLoteConhecido=" + m.getId());
+                }
+            }
+            if (cenario.usuarioId != null && em.find(Usuario.class, cenario.usuarioId) != null) {
+                encontrados.add("usuarioConhecido=" + cenario.usuarioId);
+            }
+            if (cenario.produtoId != null && em.find(ProdutoFenoRacao.class, cenario.produtoId) != null) {
+                encontrados.add("produtoConhecido=" + cenario.produtoId);
+            }
+            if (cenario.loteId != null && em.find(LoteFenoRacao.class, cenario.loteId) != null) {
+                encontrados.add("loteConhecido=" + cenario.loteId);
+            }
         }
         return encontrados;
     }
@@ -536,44 +765,50 @@ class FenoRacaoSaidaMySqlIntegracaoTest {
             transacao().executeWithoutResult(status -> {
                 em.clear();
                 registrosLocalizados = identificarRegistros();
-                var usuarios = usuariosDaExecucao();
-                var produtos = produtosDaExecucao();
-                var lotes = lotesDaExecucao();
-                exigirPropriedade(usuarios.size() <= 1 && produtos.size() <= 1 && lotes.size() <= 1);
-                // Confere toda a cadeia ANTES de agendar a primeira exclusao.
-                for (var u : usuarios) {
-                    exigirPropriedade(Objects.equals(usuarioId, u.getId())
-                            && matricula.equals(u.getMatricula()) && email.equals(u.getEmail()));
+                for (Cenario cenario : cenarios) {
+                    var usuarios = usuariosDoCenario(cenario);
+                    var produtos = produtosDoCenario(cenario);
+                    var lotes = lotesDoCenario(cenario);
+                    exigirPropriedade(usuarios.size() <= 1 && produtos.size() <= 1 && lotes.size() <= 1);
+                    for (var u : usuarios) {
+                        exigirPropriedade(Objects.equals(cenario.usuarioId, u.getId())
+                                && cenario.matricula.equals(u.getMatricula())
+                                && cenario.email.equals(u.getEmail()));
+                    }
+                    for (var p : produtos) {
+                        exigirPropriedade(Objects.equals(cenario.produtoId, p.getId())
+                                && cenario.nomeProduto.equals(p.getNomeProduto())
+                                && Objects.equals(cenario.usuarioId, p.getUsuarioCadastroId())
+                                && p.getTipoProduto() == TipoProdutoFenoRacao.FENO
+                                && p.getPesoUnidadeKg() != null
+                                && cenario.pesoUnidade.compareTo(p.getPesoUnidadeKg()) == 0
+                                && usuarios.size() == 1);
+                    }
+                    List<MovimentacaoFenoRacao> movimentos = new ArrayList<>();
+                    for (var l : lotes) {
+                        exigirPropriedade(Objects.equals(cenario.loteId, l.getId())
+                                && cenario.codigoLote.equals(l.getCodigoLote())
+                                && Objects.equals(cenario.produtoId, l.getProduto().getId())
+                                && Objects.equals(cenario.usuarioId, l.getUsuarioCadastroId())
+                                && produtos.size() == 1);
+                        movimentos.addAll(movimentosDoLote(l.getId()));
+                    }
+                    for (var m : movimentos) {
+                        exigirPropriedade(cenario.documento.equals(m.getNumeroDocumento())
+                                && Objects.equals(cenario.usuarioId, m.getUsuarioId())
+                                && Objects.equals(cenario.produtoId, m.getProduto().getId())
+                                && Objects.equals(cenario.loteId, m.getLote().getId())
+                                && m.getTipoMovimentacao() == TipoMovimentacaoFenoRacao.SAIDA);
+                    }
+                    movimentos.forEach(em::remove);
+                    em.flush();
+                    lotes.forEach(em::remove);
+                    em.flush();
+                    produtos.forEach(em::remove);
+                    em.flush();
+                    usuarios.forEach(em::remove);
+                    em.flush();
                 }
-                for (var p : produtos) {
-                    exigirPropriedade(Objects.equals(produtoId, p.getId()) && nomeProduto.equals(p.getNomeProduto())
-                            && Objects.equals(usuarioId, p.getUsuarioCadastroId())
-                            && p.getTipoProduto() == TipoProdutoFenoRacao.FENO
-                            && p.getPesoUnidadeKg() != null && pesoUnidade.compareTo(p.getPesoUnidadeKg()) == 0
-                            && usuarios.size() == 1);
-                }
-                List<MovimentacaoFenoRacao> movimentos = new ArrayList<>();
-                for (var l : lotes) {
-                    exigirPropriedade(Objects.equals(loteId, l.getId()) && matricula.equals(l.getCodigoLote())
-                            && Objects.equals(produtoId, l.getProduto().getId())
-                            && Objects.equals(usuarioId, l.getUsuarioCadastroId()) && produtos.size() == 1);
-                    movimentos.addAll(movimentosDoLote(l.getId()));
-                }
-                for (var m : movimentos) {
-                    exigirPropriedade(documento.equals(m.getNumeroDocumento())
-                            && Objects.equals(usuarioId, m.getUsuarioId())
-                            && Objects.equals(produtoId, m.getProduto().getId())
-                            && Objects.equals(loteId, m.getLote().getId())
-                            && m.getTipoMovimentacao() == TipoMovimentacaoFenoRacao.SAIDA);
-                }
-                movimentos.forEach(em::remove);
-                em.flush();
-                lotes.forEach(em::remove);
-                em.flush();
-                produtos.forEach(em::remove);
-                em.flush();
-                usuarios.forEach(em::remove);
-                em.flush();
             });
             limpezaEmAndamento = false;
             registrosLocalizados = transacao().execute(status -> {
@@ -596,9 +831,7 @@ class FenoRacaoSaidaMySqlIntegracaoTest {
                 falha.addSuppressed(falhaDiagnostico);
                 diagnostico = "Nao foi possivel confirmar residuos; ultimos localizados=" + registrosLocalizados;
             }
-            throw new IllegalStateException("Limpeza incompleta da execucao " + marca
-                    + "; IDs conhecidos: usuario=" + usuarioId + ", produto=" + produtoId
-                    + ", lote=" + loteId + ", movimentacaoResposta=" + movimentacaoId
+            throw new IllegalStateException("Limpeza incompleta da execucao; cenarios=" + cenarios.size()
                     + ". " + diagnostico + ". Nenhuma exclusao ampla foi autorizada.", falha);
         }
     }
